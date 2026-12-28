@@ -22,6 +22,7 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import java.io.File
@@ -110,7 +111,7 @@ class OverlayService : Service() {
         val opts = PoseLandmarker.PoseLandmarkerOptions.builder()
             .setBaseOptions(BaseOptions.builder()
                 .setModelAssetPath(file.absolutePath)
-                .setDelegate(BaseOptions.Delegate.GPU).build())
+                .setDelegate(Delegate.GPU).build())
             .setRunningMode(RunningMode.LIVE_STREAM)
             .setNumPoses(5)
             .setMinPoseDetectionConfidence(0.3f)
