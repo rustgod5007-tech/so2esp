@@ -62,11 +62,13 @@ class OverlayService : Service() {
     @Volatile private var lastPoses = 0
     @Volatile private var lastFrameAt = 0L
     @Volatile private var rot = 0
+    @Volatile private var longSide = 1280
+    @Volatile private var shortSide = 720
 
     private val rotationListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
         override fun onDisplayRemoved(id: Int) {}
-        override fun onDisplayChanged(id: Int) { handler.post { rebuild() } }
+        override fun onDisplayChanged(id: Int) { handler.post { onRotation() } }
     }
 
     override fun onCreate() {
@@ -155,7 +157,71 @@ class OverlayService : Service() {
             display = dm.getDisplay(Display.DEFAULT_DISPLAY)
             dm.registerDisplayListener(rotationListener, handler)
 
-            rebuild()
+            startCapture()
+        } catch (t: Throwable) { fail(t) }
+    }
+
+    private fun startCapture() {
+        try {
+            val d = display ?: return
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION") d.getRealMetrics(dm)
+            rot = d.rotation
+            longSide = maxOf(dm.widthPixels, dm.heightPixels) / 2
+            shortSide = minOf(dm.widthPixels, dm.heightPixels) / 2
+
+            val r = ImageReader.newInstance(longSide, shortSide, PixelFormat.RGBA_8888, 2)
+            reader = r
+            r.setOnImageAvailableListener({ ir ->
+                try {
+                    val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    val now = System.currentTimeMillis()
+                    if (now - lastFrameAt < 60L || !busy.compareAndSet(false, true)) {
+                        img.close(); return@setOnImageAvailableListener
+                    }
+                    lastFrameAt = now
+                    worker.execute {
+                        try {
+                            val iw = img.width
+                            val ih = img.height
+                            val full = toBitmap(img, iw, ih)
+                            val cw = (iw * 0.7f).toInt()
+                            val cl = ((iw - cw) / 2f).toInt()
+                            val crop = Bitmap.createBitmap(full, cl, 0, cw, ih)
+                            full.recycle()
+                            overlay?.cropLeft = cl.toFloat() / iw
+                            overlay?.cropWidth = cw.toFloat() / iw
+                            frames.incrementAndGet()
+                            landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
+                            crop.recycle()
+                            stat()
+                        } catch (t: Throwable) { fail(t) }
+                        finally { busy.set(false); img.close() }
+                    }
+                } catch (t: Throwable) { fail(t) }
+            }, handler)
+
+            vd = projection?.createVirtualDisplay("esp", longSide, shortSide, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler)
+            stat()
+        } catch (t: Throwable) { fail(t) }
+    }
+
+    private fun onRotation() {
+        try {
+            val d = display ?: return
+            val nr = d.rotation
+            if (nr == rot) return
+            rot = nr
+            val v = vd ?: return
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION") d.getRealMetrics(dm)
+            val w = if (nr == 0 || nr == 2) minOf(dm.widthPixels, dm.heightPixels) / 2
+                    else maxOf(dm.widthPixels, dm.heightPixels) / 2
+            val h = if (nr == 0 || nr == 2) maxOf(dm.widthPixels, dm.heightPixels) / 2
+                    else minOf(dm.widthPixels, dm.heightPixels) / 2
+            projection?.resize(v, w, h, dm.densityDpi)
+            stat()
         } catch (t: Throwable) { fail(t) }
     }
 
@@ -211,53 +277,6 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT)
         lp.gravity = Gravity.TOP or Gravity.START
         wm?.addView(v, lp)
-    }
-
-    private fun rebuild() {
-        try {
-            val d = display ?: return
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION") d.getRealMetrics(dm)
-            rot = d.rotation
-            val w = (if (rot == 0 || rot == 2) dm.widthPixels else dm.heightPixels) / 2
-            val h = (if (rot == 0 || rot == 2) dm.heightPixels else dm.widthPixels) / 2
-            stat()
-
-            reader?.close()
-            vd?.release()
-
-            val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-            reader = r
-            r.setOnImageAvailableListener({ ir ->
-                try {
-                    val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    val now = System.currentTimeMillis()
-                    if (now - lastFrameAt < 60L || !busy.compareAndSet(false, true)) {
-                        img.close(); return@setOnImageAvailableListener
-                    }
-                    lastFrameAt = now
-                    worker.execute {
-                        try {
-                            val full = toBitmap(img, w, h)
-                            val cw = (w * 0.7f).toInt()
-                            val cl = ((w - cw) / 2f).toInt()
-                            val crop = Bitmap.createBitmap(full, cl, 0, cw, h)
-                            full.recycle()
-                            overlay?.cropLeft = cl.toFloat() / w
-                            overlay?.cropWidth = cw.toFloat() / w
-                            frames.incrementAndGet()
-                            landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
-                            crop.recycle()
-                            stat()
-                        } catch (t: Throwable) { fail(t) }
-                        finally { busy.set(false); img.close() }
-                    }
-                } catch (t: Throwable) { fail(t) }
-            }, handler)
-
-            vd = projection?.createVirtualDisplay("esp", w, h, dm.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler)
-        } catch (t: Throwable) { fail(t) }
     }
 
     private fun toBitmap(img: Image, w: Int, h: Int): Bitmap {
