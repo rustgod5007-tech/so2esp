@@ -11,6 +11,7 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -58,6 +59,13 @@ class MainActivity : AppCompatActivity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
     }
 
+    override fun onResume() {
+        super.onResume()
+        val f = File(filesDir, "last.txt")
+        if (f.exists() && f.length() > 0)
+            status.text = f.readText().takeLast(700)
+    }
+
     private fun begin() {
         if (!Settings.canDrawOverlays(this)) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -65,6 +73,7 @@ class MainActivity : AppCompatActivity() {
             status.text = "Разреши «Поверх других приложений», потом вернись и нажми снова"
             return
         }
+        try { File(filesDir, "last.txt").writeText("") } catch (_: Throwable) {}
         val mpm = getSystemService(MediaProjectionManager::class.java)
         capture.launch(mpm.createScreenCaptureIntent())
     }
