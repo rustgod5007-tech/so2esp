@@ -29,6 +29,7 @@ import java.io.File
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class OverlayService : Service() {
 
@@ -52,9 +53,15 @@ class OverlayService : Service() {
     private var wm: WindowManager? = null
     private var display: Display? = null
     private val busy = AtomicBoolean(false)
+    private val frames = AtomicLong(0)
     private val worker = Executors.newSingleThreadExecutor()
     private val thread = HandlerThread("esp").apply { start() }
     private val handler = Handler(thread.looper)
+
+    @Volatile private var modelBytes = 0L
+    @Volatile private var lastPoses = 0
+    @Volatile private var lastFrameAt = 0L
+    @Volatile private var rot = 0
 
     private val rotationListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -95,43 +102,63 @@ class OverlayService : Service() {
         else startForeground(1, n)
     }
 
+    private fun stat() {
+        overlay?.setInfo("m=$modelBytes f=${frames.get()} p=$lastPoses r=$rot")
+    }
+
     private fun boot(code: Int, data: Intent) {
         wm = getSystemService(WindowManager::class.java)
         addOverlay()
 
         val file = File(filesDir, MODEL)
-        if (!file.exists()) {
+        if (!file.exists() || file.length() < 100000L) {
             try {
                 URL(URL_M).openStream().use { input ->
                     file.outputStream().use { input.copyTo(it) }
                 }
             } catch (e: Exception) { Log.e(TAG, "model dl", e) }
         }
+        modelBytes = file.length()
+        stat()
 
         val opts = PoseLandmarker.PoseLandmarkerOptions.builder()
             .setBaseOptions(BaseOptions.builder()
                 .setModelAssetPath(file.absolutePath)
                 .setDelegate(Delegate.GPU).build())
             .setRunningMode(RunningMode.LIVE_STREAM)
-            .setNumPoses(5)
-            .setMinPoseDetectionConfidence(0.3f)
-            .setMinPosePresenceConfidence(0.3f)
-            .setMinTrackingConfidence(0.3f)
-            .setResultListener { r, _ -> overlay?.setPoses(r.landmarks()) }
+            .setNumPoses(8)
+            .setMinPoseDetectionConfidence(0.2f)
+            .setMinPosePresenceConfidence(0.2f)
+            .setMinTrackingConfidence(0.2f)
+            .setResultListener { r, _ ->
+                lastPoses = r.landmarks().size
+                overlay?.setPoses(r.landmarks())
+                stat()
+            }
             .setErrorListener { e -> Log.e(TAG, "mp", e) }
             .build()
 
         landmarker = try { PoseLandmarker.createFromOptions(this, opts) }
         catch (e: Exception) {
+            Log.e(TAG, "gpu fail", e)
             val cpu = PoseLandmarker.PoseLandmarkerOptions.builder()
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath(file.absolutePath).build())
                 .setRunningMode(RunningMode.LIVE_STREAM)
-                .setNumPoses(5)
-                .setMinPoseDetectionConfidence(0.3f)
-                .setResultListener { r, _ -> overlay?.setPoses(r.landmarks()) }
+                .setNumPoses(8)
+                .setMinPoseDetectionConfidence(0.2f)
+                .setResultListener { r, _ ->
+                    lastPoses = r.landmarks().size
+                    overlay?.setPoses(r.landmarks())
+                    stat()
+                }
                 .setErrorListener { e2 -> Log.e(TAG, "mp", e2) }
                 .build()
-            PoseLandmarker.createFromOptions(this, cpu)
+            try { PoseLandmarker.createFromOptions(this, cpu) }
+            catch (e2: Exception) {
+                Log.e(TAG, "cpu fail", e2)
+                overlay?.setInfo("MODEL FAIL m=$modelBytes")
+                null
+            }
         }
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
@@ -167,9 +194,10 @@ class OverlayService : Service() {
         val d = display ?: return
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION") d.getRealMetrics(dm)
-        val rot = d.rotation
+        rot = d.rotation
         val w = (if (rot == 0 || rot == 2) dm.widthPixels else dm.heightPixels) / 2
         val h = (if (rot == 0 || rot == 2) dm.heightPixels else dm.widthPixels) / 2
+        stat()
 
         reader?.close()
         vd?.release()
@@ -178,13 +206,24 @@ class OverlayService : Service() {
         reader = r
         r.setOnImageAvailableListener({ ir ->
             val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
-            if (!busy.compareAndSet(false, true)) { img.close(); return@setOnImageAvailableListener }
+            val now = System.currentTimeMillis()
+            if (now - lastFrameAt < 60L || !busy.compareAndSet(false, true)) {
+                img.close(); return@setOnImageAvailableListener
+            }
+            lastFrameAt = now
             worker.execute {
                 try {
-                    val bmp = toBitmap(img, w, h)
-                    landmarker?.detectAsync(BitmapImageBuilder(bmp).build(),
-                        System.currentTimeMillis())
-                    bmp.recycle()
+                    val full = toBitmap(img, w, h)
+                    val cw = (w * 0.7f).toInt()
+                    val cl = ((w - cw) / 2f).toInt()
+                    val crop = Bitmap.createBitmap(full, cl, 0, cw, h)
+                    full.recycle()
+                    overlay?.cropLeft = cl.toFloat() / w
+                    overlay?.cropWidth = cw.toFloat() / w
+                    frames.incrementAndGet()
+                    landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
+                    crop.recycle()
+                    stat()
                 } catch (e: Exception) { Log.e(TAG, "frame", e) }
                 finally { busy.set(false); img.close() }
             }
