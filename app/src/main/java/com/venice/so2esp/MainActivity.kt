@@ -70,9 +70,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchGame() {
-        val i = packageManager.getLaunchIntentForPackage("com.axlebolt.standoff2")
-        if (i != null) startActivity(i)
-        else startActivity(Intent(Intent.ACTION_VIEW,
+        val direct = packageManager.getLaunchIntentForPackage("com.axlebolt.standoff2")
+        if (direct != null) { startActivity(direct); return }
+
+        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        for (ri in packageManager.queryIntentActivities(main, 0)) {
+            val p = ri.activityInfo.packageName.lowercase()
+            if (p.contains("standoff") || p.contains("axlebolt")) {
+                startActivity(Intent(main).setClassName(
+                    ri.activityInfo.packageName, ri.activityInfo.name))
+                return
+            }
+        }
+        startActivity(Intent(Intent.ACTION_VIEW,
             Uri.parse("https://play.google.com/store/apps/details?id=com.axlebolt.standoff2")))
     }
 }
