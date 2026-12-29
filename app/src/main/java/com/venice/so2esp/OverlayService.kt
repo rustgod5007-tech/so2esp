@@ -69,13 +69,28 @@ class OverlayService : Service() {
         override fun onDisplayChanged(id: Int) { handler.post { rebuild() } }
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> fail(e) }
+    }
+
+    private fun fail(t: Throwable) {
+        Log.e(TAG, "fail", t)
+        try {
+            File(filesDir, "last.txt").writeText(
+                t.javaClass.simpleName + ": " + t.message + "\n" +
+                Log.getStackTraceString(t).take(600))
+        } catch (_: Throwable) {}
+        try { overlay?.setInfo("ERR " + (t.message ?: t.javaClass.simpleName)) } catch (_: Throwable) {}
+    }
+
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
             ACTION_START -> {
-                startForeground()
+                try { startForeground() } catch (t: Throwable) { fail(t) }
                 val code = intent.getIntExtra(EXTRA_CODE, 0)
                 val data = intent.getParcelableExtra<Intent>(EXTRA_DATA)
                 if (data != null) handler.post { boot(code, data) }
@@ -107,20 +122,44 @@ class OverlayService : Service() {
     }
 
     private fun boot(code: Int, data: Intent) {
-        wm = getSystemService(WindowManager::class.java)
-        addOverlay()
+        try {
+            wm = getSystemService(WindowManager::class.java)
+            addOverlay()
 
-        val file = File(filesDir, MODEL)
-        if (!file.exists() || file.length() < 100000L) {
+            val file = File(filesDir, MODEL)
+            if (!file.exists() || file.length() < 100000L) {
+                try {
+                    URL(URL_M).openStream().use { input ->
+                        file.outputStream().use { input.copyTo(it) }
+                    }
+                } catch (t: Throwable) { fail(t) }
+            }
+            modelBytes = file.length()
+            stat()
+            if (modelBytes < 100000L) { overlay?.setInfo("MODEL FAIL m=$modelBytes"); return }
+
             try {
-                URL(URL_M).openStream().use { input ->
-                    file.outputStream().use { input.copyTo(it) }
-                }
-            } catch (e: Exception) { Log.e(TAG, "model dl", e) }
-        }
-        modelBytes = file.length()
-        stat()
+                landmarker = build(file)
+            } catch (t: Throwable) { fail(t); return }
+            overlay?.setInfo("model ok")
 
+            val mpm = getSystemService(MediaProjectionManager::class.java)
+            val p = mpm.getMediaProjection(code, data)
+            if (p == null) { overlay?.setInfo("PROJ NULL"); return }
+            projection = p
+            p.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() { stopSelf() }
+            }, handler)
+
+            val dm = getSystemService(DisplayManager::class.java)
+            display = dm.getDisplay(Display.DEFAULT_DISPLAY)
+            dm.registerDisplayListener(rotationListener, handler)
+
+            rebuild()
+        } catch (t: Throwable) { fail(t) }
+    }
+
+    private fun build(file: File): PoseLandmarker {
         val opts = PoseLandmarker.PoseLandmarkerOptions.builder()
             .setBaseOptions(BaseOptions.builder()
                 .setModelAssetPath(file.absolutePath)
@@ -138,41 +177,25 @@ class OverlayService : Service() {
             .setErrorListener { e -> Log.e(TAG, "mp", e) }
             .build()
 
-        landmarker = try { PoseLandmarker.createFromOptions(this, opts) }
-        catch (e: Exception) {
-            Log.e(TAG, "gpu fail", e)
-            val cpu = PoseLandmarker.PoseLandmarkerOptions.builder()
-                .setBaseOptions(BaseOptions.builder().setModelAssetPath(file.absolutePath).build())
-                .setRunningMode(RunningMode.LIVE_STREAM)
-                .setNumPoses(8)
-                .setMinPoseDetectionConfidence(0.2f)
-                .setResultListener { r, _ ->
-                    lastPoses = r.landmarks().size
-                    overlay?.setPoses(r.landmarks())
-                    stat()
-                }
-                .setErrorListener { e2 -> Log.e(TAG, "mp", e2) }
-                .build()
-            try { PoseLandmarker.createFromOptions(this, cpu) }
-            catch (e2: Exception) {
-                Log.e(TAG, "cpu fail", e2)
-                overlay?.setInfo("MODEL FAIL m=$modelBytes")
-                null
-            }
+        try {
+            return PoseLandmarker.createFromOptions(this, opts)
+        } catch (t: Throwable) {
+            Log.e(TAG, "gpu fail", t)
         }
 
-        val mpm = getSystemService(MediaProjectionManager::class.java)
-        val p = mpm.getMediaProjection(code, data) ?: return
-        projection = p
-        p.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { stopSelf() }
-        }, handler)
-
-        val dm = getSystemService(DisplayManager::class.java)
-        display = dm.getDisplay(Display.DEFAULT_DISPLAY)
-        dm.registerDisplayListener(rotationListener, handler)
-
-        rebuild()
+        val cpu = PoseLandmarker.PoseLandmarkerOptions.builder()
+            .setBaseOptions(BaseOptions.builder().setModelAssetPath(file.absolutePath).build())
+            .setRunningMode(RunningMode.LIVE_STREAM)
+            .setNumPoses(8)
+            .setMinPoseDetectionConfidence(0.2f)
+            .setResultListener { r, _ ->
+                lastPoses = r.landmarks().size
+                overlay?.setPoses(r.landmarks())
+                stat()
+            }
+            .setErrorListener { e2 -> Log.e(TAG, "mp", e2) }
+            .build()
+        return PoseLandmarker.createFromOptions(this, cpu)
     }
 
     private fun addOverlay() {
@@ -191,46 +214,50 @@ class OverlayService : Service() {
     }
 
     private fun rebuild() {
-        val d = display ?: return
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION") d.getRealMetrics(dm)
-        rot = d.rotation
-        val w = (if (rot == 0 || rot == 2) dm.widthPixels else dm.heightPixels) / 2
-        val h = (if (rot == 0 || rot == 2) dm.heightPixels else dm.widthPixels) / 2
-        stat()
+        try {
+            val d = display ?: return
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION") d.getRealMetrics(dm)
+            rot = d.rotation
+            val w = (if (rot == 0 || rot == 2) dm.widthPixels else dm.heightPixels) / 2
+            val h = (if (rot == 0 || rot == 2) dm.heightPixels else dm.widthPixels) / 2
+            stat()
 
-        reader?.close()
-        vd?.release()
+            reader?.close()
+            vd?.release()
 
-        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        reader = r
-        r.setOnImageAvailableListener({ ir ->
-            val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
-            val now = System.currentTimeMillis()
-            if (now - lastFrameAt < 60L || !busy.compareAndSet(false, true)) {
-                img.close(); return@setOnImageAvailableListener
-            }
-            lastFrameAt = now
-            worker.execute {
+            val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            reader = r
+            r.setOnImageAvailableListener({ ir ->
                 try {
-                    val full = toBitmap(img, w, h)
-                    val cw = (w * 0.7f).toInt()
-                    val cl = ((w - cw) / 2f).toInt()
-                    val crop = Bitmap.createBitmap(full, cl, 0, cw, h)
-                    full.recycle()
-                    overlay?.cropLeft = cl.toFloat() / w
-                    overlay?.cropWidth = cw.toFloat() / w
-                    frames.incrementAndGet()
-                    landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
-                    crop.recycle()
-                    stat()
-                } catch (e: Exception) { Log.e(TAG, "frame", e) }
-                finally { busy.set(false); img.close() }
-            }
-        }, handler)
+                    val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    val now = System.currentTimeMillis()
+                    if (now - lastFrameAt < 60L || !busy.compareAndSet(false, true)) {
+                        img.close(); return@setOnImageAvailableListener
+                    }
+                    lastFrameAt = now
+                    worker.execute {
+                        try {
+                            val full = toBitmap(img, w, h)
+                            val cw = (w * 0.7f).toInt()
+                            val cl = ((w - cw) / 2f).toInt()
+                            val crop = Bitmap.createBitmap(full, cl, 0, cw, h)
+                            full.recycle()
+                            overlay?.cropLeft = cl.toFloat() / w
+                            overlay?.cropWidth = cw.toFloat() / w
+                            frames.incrementAndGet()
+                            landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
+                            crop.recycle()
+                            stat()
+                        } catch (t: Throwable) { fail(t) }
+                        finally { busy.set(false); img.close() }
+                    }
+                } catch (t: Throwable) { fail(t) }
+            }, handler)
 
-        vd = projection?.createVirtualDisplay("esp", w, h, dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler)
+            vd = projection?.createVirtualDisplay("esp", w, h, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler)
+        } catch (t: Throwable) { fail(t) }
     }
 
     private fun toBitmap(img: Image, w: Int, h: Int): Bitmap {
@@ -244,12 +271,14 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
-        try { reader?.close() } catch (_: Exception) {}
-        try { vd?.release() } catch (_: Exception) {}
-        try { projection?.stop() } catch (_: Exception) {}
-        try { landmarker?.close() } catch (_: Exception) {}
-        overlay?.let { try { wm?.removeView(it) } catch (_: Exception) {} }
-        getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(rotationListener)
+        try { reader?.close() } catch (_: Throwable) {}
+        try { vd?.release() } catch (_: Throwable) {}
+        try { projection?.stop() } catch (_: Throwable) {}
+        try { landmarker?.close() } catch (_: Throwable) {}
+        overlay?.let { try { wm?.removeView(it) } catch (_: Throwable) {} }
+        try {
+            getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(rotationListener)
+        } catch (_: Throwable) {}
         worker.shutdown()
         thread.quitSafely()
         super.onDestroy()
