@@ -220,7 +220,7 @@ class OverlayService : Service() {
                     else maxOf(dm.widthPixels, dm.heightPixels) / 2
             val h = if (nr == 0 || nr == 2) maxOf(dm.widthPixels, dm.heightPixels) / 2
                     else minOf(dm.widthPixels, dm.heightPixels) / 2
-            projection?.resize(v, w, h, dm.densityDpi)
+            v.resize(w, h, dm.densityDpi)
             stat()
         } catch (t: Throwable) { fail(t) }
     }
